@@ -12,15 +12,23 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+let cachedClientKey = '';
+let cachedClient: GoogleGenAI | null = null;
+
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({
+  if (cachedClient && cachedClientKey === apiKey) {
+    return cachedClient;
+  }
+  cachedClientKey = apiKey;
+  cachedClient = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+  return cachedClient;
 }
 
 type InteractionSource = { url: string; title?: string };
@@ -328,10 +336,36 @@ const CORE_TOOLS = [
   },
 ];
 
-const SEARCH_AND_CORE_TOOLS = [{ type: 'google_search' as const }, ...CORE_TOOLS];
+const URL_CONTEXT_TOOL = CORE_TOOLS[0];
+const PDF_TOOL = CORE_TOOLS[1];
+const TEST_TOOL = CORE_TOOLS[2];
+const GOOGLE_SEARCH_TOOL = { type: 'google_search' as const };
 
 // Avoid stalling every prompt on google_search if this key's free-tier quota does not include Search grounding.
 let searchQuotaCooldownUntil = 0;
+
+function buildToolSummaryText(pdfs: SanitizedPdfSpec[], tests: SanitizedTestSpec[]): string {
+  const lines: string[] = [];
+
+  if (pdfs.length > 0) {
+    for (const pdf of pdfs) {
+      const headings = pdf.sections.map((s, i) => `${i + 1}. ${s.heading}`).join('\n');
+      lines.push(
+        `I have created your downloadable PDF titled "${pdf.title}" with ${pdf.sections.length} section${pdf.sections.length === 1 ? '' : 's'}:\n${headings}\n\nClick Download PDF on the card below to save or print it.`
+      );
+    }
+  }
+
+  if (tests.length > 0) {
+    for (const test of tests) {
+      lines.push(
+        `I have built your ${test.questions.length}-question practice test titled "${test.title}" (${test.subject}${test.chapter ? ` - ${test.chapter}` : ''}).\n\nClick Start Test on the card below to take it with instant feedback, or click Download Paper PDF for a printable question paper and answer key.`
+      );
+    }
+  }
+
+  return lines.join('\n\n');
+}
 
 function getApiErrorDetails(err: unknown): { status: number; message: string } {
   const rawMessage = err instanceof Error ? err.message : 'AI request failed.';
@@ -410,40 +444,128 @@ async function startServer() {
       }
 
       const today = new Date().toISOString().slice(0, 10);
-      const systemInstruction = `You are a thorough, knowledgeable, and reliable Class 9 NSTSE study mentor and teacher (${persona || 'Gemini Helium'}) helping Paras.
-Today's date is ${today}. You have these real tools enabled:
-- Google Search (google_search): Search Google for live information, exam updates, dates, recent discoveries, and fact verification.
-- URL Context (url_context): Read and analyze specific webpage URLs pasted by the student.
-- generate_pdf: Create a real downloadable, formatted multi-page PDF (formula sheets, chapter notes, solved guides, revision sheets). Call this whenever the student asks for a PDF, downloadable notes, or printable study sheet.
-- create_test: Create a real interactive MCQ test or mock exam that opens right inside the app AND can be downloaded as a printable Question Paper PDF with Answer Key. Call this whenever the student asks you to make a test, quiz, mock, or practice paper. (Double-check EVERY answer and calculation before putting questions in create_test!)
+      const trimmedPrompt = prompt.trim();
+      const wantsUrlContext = /https?:\/\/\S+/i.test(trimmedPrompt);
+      const wantsPdf = /\b(pdf|downloadable|printable|notes sheet|formula sheet|revision sheet|export|save as|document|worksheet)\b/i.test(
+        trimmedPrompt
+      );
+      const wantsTest = /\b(test|quiz|mock|practice set|practice paper|question paper|mcq|mcqs|assessment|exam paper|questions on)\b/i.test(
+        trimmedPrompt
+      );
+      const wantsWebSearch =
+        /\b(search|google|latest|today|recent|current|news|live|2025|2026|2027|notification|schedule|date|announced|who won|price|weather|score today|browse)\b/i.test(
+          trimmedPrompt
+        );
 
-How to answer every question:
-1. Answer the exact question the student asked directly and accurately. Never give generic canned responses or repeat earlier answers. Only discuss the student's practice stats/weak chapters when the student asks about their progress, scores, or what to study.
-2. Give a thorough, well-explained answer—NEVER give lazy 1-line replies (unless the student specifically asks for a one-line summary). Aim for the depth of an excellent in-person teacher:
-   - Start with a clear, direct answer or main idea.
-   - Break down the concept or derivation step by step, explaining WHY each step works.
-   - For Mathematics, Physics, or Chemistry numericals and concepts, include a complete worked example with given values, formula, substitution, units, and final verified answer.
-   - Mention common student mistakes or NSTSE Olympiad traps to avoid when relevant.
-   - Finish with a short takeaway or quick practice tip if helpful.
-3. For PDF requests, call generate_pdf with rich, complete, well-organized sections (not skeletal bullet lists!). For test requests, call create_test with verified options (4 unique choices per question) and full step-by-step explanations. If asked for both a test and a PDF, call create_test (it includes a built-in PDF download button too) and generate_pdf if separate study notes were also requested.
-4. For follow-up questions, build directly on the earlier conversation history.
-5. For non-example or general/current-events questions (even beyond Class 9 textbooks), give a complete, accurate, well-structured answer using Google Search and URL Context whenever helpful.
-6. Formatting rules (strict):
-   - Plain readable text only: NEVER use Markdown symbols (#, ##, ###, **, *, backticks, or --- divider lines) and NEVER use LaTeX or dollar signs ($...$, \\frac, \\text).
-   - Write formulas cleanly using normal readable symbols (examples: s = ut + (1/2)at², v² − u² = 2as, n = given mass / molar mass, x³ + y³ + z³ − 3xyz, 6.022 × 10²³, √, π, →).
-   - Use short readable paragraphs and clean numbered lists (1., 2., 3.) or plain dashes (-) so long explanations stay easy to scan.`;
+      const wordLimitMatch = trimmedPrompt.match(
+        /\b(?:in|within|under|max(?:imum)?|about|around|no more than|less than|up to)?\s*(\d{1,4})\s*words?\b/i
+      );
+      const unitLimitMatch = trimmedPrompt.match(
+        /\b(?:in|within|under|max(?:imum)?|about|around|no more than|less than|up to)?\s*(\d{1,2})\s*(lines?|sentences?|bullets?|points?)\b/i
+      );
+      const explicitWordLimit = wordLimitMatch ? Math.min(1500, Math.max(5, Number(wordLimitMatch[1]))) : null;
+      const explicitUnitLimit = unitLimitMatch
+        ? { count: Math.min(20, Math.max(1, Number(unitLimitMatch[1]))), unit: unitLimitMatch[2].toLowerCase() }
+        : null;
+      const wantsOneLine = /\b(one line|1 line|single line|one sentence|1 sentence|tldr|tl;dr|yes or no|one word|1 word)\b/i.test(
+        trimmedPrompt
+      );
+      const wantsShort = /\b(short|brief|briefly|concise|quick|simple|simply|compact|just the answer|only answer|direct answer|to the point|summary|summarize|in short)\b/i.test(
+        trimmedPrompt
+      );
+      const wantsDetailed = /\b(in detail|detailed|elaborate|thorough|deep dive|full explanation|essay|step by step|complete guide|worked example|comprehensive|explain fully|long answer|all details)\b/i.test(
+        trimmedPrompt
+      );
+
+      const isSimpleQuestion =
+        !wantsUrlContext &&
+        !wantsPdf &&
+        !wantsTest &&
+        !wantsWebSearch &&
+        !wantsDetailed &&
+        (Boolean(explicitWordLimit && explicitWordLimit <= 100) ||
+          Boolean(explicitUnitLimit && explicitUnitLimit.count <= 5) ||
+          wantsOneLine ||
+          wantsShort ||
+          (trimmedPrompt.length <= 120 &&
+            !/\b(derive|derivation|proof|prove|solve|calculate|numerical|compare|difference)\b/i.test(
+              trimmedPrompt
+            )));
+
+      let lengthDirective =
+        'Default length: keep it crisp, focused, and easy to scan (roughly 50 to 130 words). Give the direct answer first, then only the essential steps or one short example if it truly helps. Skip extra tips, exam traps, or filler.';
+      if (explicitWordLimit) {
+        lengthDirective = `STRICT LENGTH LIMIT: The user explicitly asked for about/under ${explicitWordLimit} words. Stay strictly within ${explicitWordLimit} words—do not exceed it.`;
+      } else if (explicitUnitLimit) {
+        lengthDirective = `STRICT LENGTH LIMIT: The user explicitly asked for ${explicitUnitLimit.count} ${explicitUnitLimit.unit}. Return exactly/at most ${explicitUnitLimit.count} ${explicitUnitLimit.unit} with no extra intro or outro.`;
+      } else if (wantsOneLine) {
+        lengthDirective =
+          'STRICT LENGTH LIMIT: Answer in a single crisp sentence (or single word/number if asked for a yes/no or one-word answer). Zero extra explanation.';
+      } else if (wantsShort) {
+        lengthDirective =
+          'STRICT LENGTH LIMIT: Keep the answer very brief—1 to 3 short sentences (under 60 words). Straight to the point, no fluff.';
+      } else if (wantsDetailed) {
+        lengthDirective =
+          'The user asked for detail: give a well-structured, thorough explanation with clear steps and a worked example where helpful, staying tight and readable without repeating yourself.';
+      } else if (isSimpleQuestion) {
+        lengthDirective =
+          'Keep it short and direct: answer in 1 to 3 clear sentences (around 20 to 60 words). Do not pad with unrequested examples, traps, or long background.';
+      }
+
+      const canTryGoogleSearch = wantsWebSearch && Date.now() >= searchQuotaCooldownUntil;
+      const requestTools = [
+        ...(canTryGoogleSearch ? [GOOGLE_SEARCH_TOOL] : []),
+        ...(wantsUrlContext ? [URL_CONTEXT_TOOL] : []),
+        ...(wantsPdf ? [PDF_TOOL] : []),
+        ...(wantsTest ? [TEST_TOOL] : []),
+      ];
+      const coreRequestTools = requestTools.filter((t) => t.type !== 'google_search');
+      let googleSearchBlockedByQuota = wantsWebSearch && Date.now() < searchQuotaCooldownUntil;
+
+      const selectedModel = 'gemini-3.5-flash-lite';
+      const thinkingLevel = isSimpleQuestion ? 'minimal' : 'low';
+      const isToolArtifactRequest = wantsPdf || wantsTest;
+      const maxOutputTokens = isToolArtifactRequest
+        ? undefined
+        : explicitWordLimit
+          ? Math.max(120, Math.min(2000, Math.round(explicitWordLimit * 2.4)))
+          : wantsOneLine
+            ? 120
+            : explicitUnitLimit
+              ? Math.max(160, Math.min(1200, explicitUnitLimit.count * 90))
+              : wantsShort
+                ? 220
+                : wantsDetailed
+                  ? 1200
+                  : isSimpleQuestion
+                    ? 240
+                    : 480;
+
+      const systemInstruction = `You are a sharp, helpful Class 9 NSTSE study mentor (${persona || 'Gemini Flash Lite'}) helping Paras. Today is ${today}.
+
+Core rules:
+1. Understand exactly what the user needs and adapt strictly to their prompt, tone, and constraints.
+2. ${lengthDirective}
+3. Never start with greetings or filler ("Hello Paras!", "Sure!", "Great question!", "Here is a clear explanation:"). Start immediately with the answer.
+4. Only include worked examples, common mistakes, or extra sections if the user asks for them or they are strictly needed to solve a numerical problem. Only mention the student's practice stats when they ask about progress, scores, or what to study.
+5. Tools (only when provided):
+   - generate_pdf: call with complete, well-organized sections when the user wants a PDF/notes/sheet.
+   - create_test: call with verified answers, 4 distinct options per question, and clear explanations (default 10 questions if unspecified, max 25).
+   - url_context / google_search: use to ground your answer accurately.
+6. Follow-up questions: build directly on conversation history.
+7. Formatting: plain readable text only (no Markdown like #, **, *, backticks, or ---; no LaTeX like $...$ or \\frac). Use clean symbols (², ×, √, π, →).`;
 
       const historyText = Array.isArray(history)
         ? history
             .filter((m: { role?: string; text?: string; isError?: boolean }) => !m?.isError && m?.text)
-            .slice(-10)
+            .slice(isSimpleQuestion ? -4 : -8)
             .map((m: { role?: string; text?: string }) => `${m.role === 'user' ? 'Student' : 'Mentor'}: ${m.text ?? ''}`)
             .join('\n\n')
         : '';
 
       const wantsProgressContext =
         /\b(weak|strong|score|accuracy|report|progress|history|stats|study tonight|what should i study|improve|plan|remind|syllabus|chapter)\b/i.test(
-          prompt
+          trimmedPrompt
         );
 
       const fullInput = [
@@ -451,31 +573,25 @@ How to answer every question:
           ? `Student Practice Context (use only if relevant to the question):\n${JSON.stringify(context)}`
           : '',
         historyText ? `Conversation So Far:\n${historyText}` : '',
-        `Student's Current Question:\n${prompt.trim()}`,
+        `Student's Current Question:\n${trimmedPrompt}`,
       ]
         .filter(Boolean)
         .join('\n\n---\n\n');
 
-      const wantsWebSearch =
-        /\b(search|google|latest|today|recent|current|news|live|2025|2026|2027|notification|schedule|date|announced|who won|price|weather|score today|browse)\b/i.test(
-          prompt
-        );
-
-      const canTryGoogleSearch = wantsWebSearch && Date.now() >= searchQuotaCooldownUntil;
-      let activeTools: typeof CORE_TOOLS | typeof SEARCH_AND_CORE_TOOLS = canTryGoogleSearch
-        ? SEARCH_AND_CORE_TOOLS
-        : CORE_TOOLS;
-      let googleSearchBlockedByQuota = wantsWebSearch && Date.now() < searchQuotaCooldownUntil;
+      const generationConfig = {
+        thinking_level: thinkingLevel,
+        ...(maxOutputTokens ? { max_output_tokens: maxOutputTokens } : {}),
+      };
 
       let interaction1;
       try {
         interaction1 = await runWithTransientRetry(() =>
           ai.interactions.create({
-            model: 'gemini-helium',
+            model: selectedModel,
             input: fullInput,
             system_instruction: systemInstruction,
-            tools: activeTools,
-            generation_config: { thinking_level: 'medium' },
+            ...(requestTools.length > 0 ? { tools: requestTools } : {}),
+            generation_config: generationConfig,
             store: false,
           })
         );
@@ -486,17 +602,16 @@ How to answer every question:
           (msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota'));
         if (!isQuotaOnSearch) throw searchErr;
 
-        // Google Search grounding hit quota/billing limit; cool down and immediately answer with core tools
+        // Google Search grounding hit quota/billing limit; cool down and immediately answer without it
         searchQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
         googleSearchBlockedByQuota = true;
-        activeTools = CORE_TOOLS;
         interaction1 = await runWithTransientRetry(() =>
           ai.interactions.create({
-            model: 'gemini-helium',
+            model: selectedModel,
             input: fullInput,
             system_instruction: systemInstruction,
-            tools: activeTools,
-            generation_config: { thinking_level: 'medium' },
+            ...(coreRequestTools.length > 0 ? { tools: coreRequestTools } : {}),
+            generation_config: generationConfig,
             store: false,
           })
         );
@@ -516,6 +631,7 @@ How to answer every question:
       );
 
       let finalReplyRaw = turn1Extracted.text;
+      let hadInvalidToolCall = false;
 
       if (functionCalls.length > 0) {
         const resultSteps = functionCalls.map((call, idx) => {
@@ -534,6 +650,7 @@ How to answer every question:
                 }),
               };
             }
+            hadInvalidToolCall = true;
             return {
               type: 'function_result' as const,
               call_id: call.id,
@@ -557,6 +674,7 @@ How to answer every question:
                 }),
               };
             }
+            hadInvalidToolCall = true;
             return {
               type: 'function_result' as const,
               call_id: call.id,
@@ -568,6 +686,7 @@ How to answer every question:
             };
           }
 
+          hadInvalidToolCall = true;
           return {
             type: 'function_result' as const,
             call_id: call.id,
@@ -576,33 +695,36 @@ How to answer every question:
           };
         });
 
-        // Turn 2 stateless continuation: replay user_input, prior steps, and function_result steps
-        const interaction2 = await runWithTransientRetry(() =>
-          ai.interactions.create({
-            model: 'gemini-helium',
-            input: [
-              { type: 'user_input' as const, content: [{ type: 'text' as const, text: fullInput }] },
-              ...(interaction1.steps ?? []),
-              ...resultSteps,
-            ],
-            system_instruction: systemInstruction,
-            tools: activeTools,
-            generation_config: { thinking_level: 'medium' },
-            store: false,
-          })
-        );
+        // Skip the extra Turn 2 round-trip whenever PDF/test creation succeeded cleanly.
+        if (!hadInvalidToolCall && (pdfs.length > 0 || tests.length > 0)) {
+          const summaryText = buildToolSummaryText(pdfs, tests);
+          finalReplyRaw = finalReplyRaw ? `${finalReplyRaw}\n\n${summaryText}` : summaryText;
+        } else {
+          // Turn 2 stateless continuation only when a tool call needed correction or returned no artifact.
+          const interaction2 = await runWithTransientRetry(() =>
+            ai.interactions.create({
+              model: selectedModel,
+              input: [
+                { type: 'user_input' as const, content: [{ type: 'text' as const, text: fullInput }] },
+                ...(interaction1.steps ?? []),
+                ...resultSteps,
+              ],
+              system_instruction: systemInstruction,
+              ...(coreRequestTools.length > 0 ? { tools: coreRequestTools } : {}),
+              generation_config: { thinking_level: 'minimal' },
+              store: false,
+            })
+          );
 
-        const turn2Extracted = extractInteractionTextAndSources(interaction2);
-        for (const s of turn2Extracted.sources) {
-          allSourcesMap.set(s.url, s);
-        }
-        if (turn2Extracted.text) {
-          finalReplyRaw = turn2Extracted.text;
-        } else if (pdfs.length > 0 || tests.length > 0) {
-          const summaryBits: string[] = [];
-          if (pdfs.length > 0) summaryBits.push(`created ${pdfs.length} downloadable PDF document(s)`);
-          if (tests.length > 0) summaryBits.push(`built ${tests.length} interactive test(s) ready to start or export as PDF`);
-          finalReplyRaw = `I have ${summaryBits.join(' and ')} below. Click the buttons on the card to open or download them.`;
+          const turn2Extracted = extractInteractionTextAndSources(interaction2);
+          for (const s of turn2Extracted.sources) {
+            allSourcesMap.set(s.url, s);
+          }
+          if (turn2Extracted.text) {
+            finalReplyRaw = turn2Extracted.text;
+          } else if (pdfs.length > 0 || tests.length > 0) {
+            finalReplyRaw = buildToolSummaryText(pdfs, tests);
+          }
         }
       }
 
@@ -624,8 +746,8 @@ How to answer every question:
         reply: cleanReply || 'I could not generate an answer for that question. Please try rephrasing it.',
         model:
           capabilitiesUsed.length > 0
-            ? `Gemini Helium · ${capabilitiesUsed.join(' + ')}`
-            : 'Gemini Helium',
+            ? `Gemini Flash Lite · ${capabilitiesUsed.join(' + ')}`
+            : 'Gemini Flash Lite',
         sources,
         pdfs,
         tests,
@@ -655,8 +777,8 @@ How to answer every question:
 
       const interaction = await runWithTransientRetry(() =>
         ai.interactions.create({
-          model: 'gemini-helium',
-          generation_config: { thinking_level: 'medium' },
+          model: 'gemini-3.5-flash-lite',
+          generation_config: { thinking_level: 'low' },
           system_instruction:
           'You are a friendly, supportive Class 9 NSTSE study coach helping Paras review his progress. Write in simple, natural everyday English with zero Markdown symbols (#, **, backticks), zero LaTeX ($...$, \\frac), and no robotic jargon.',
         input: `Review this Class 9 NSTSE student's practice history over the "${timelineLabel || '1 Month'}" period in normal, clear English and return JSON with:
@@ -741,7 +863,7 @@ ${JSON.stringify(summaryStats)}`,
           ? parsed.sevenDaySprintPlan.map((step: unknown) => toPlainEnglish(String(step ?? '')))
           : [],
       };
-      res.json({ report: cleanReport, model: 'Gemini Helium' });
+      res.json({ report: cleanReport, model: 'Gemini Flash Lite' });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'AI report request failed.';
       res.status(500).json({ error: message, offlineFallbackRecommended: true });

@@ -101,7 +101,7 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: questionText,
-          persona: 'Gemini Helium',
+          persona: 'Gemini Flash Lite',
           history: historyContext
             .filter((m) => !m.isError)
             .slice(-10)
@@ -143,7 +143,7 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
           text: toPlainEnglish(String(data.reply)),
           engineLabel:
             data.model ||
-            (sources.length > 0 ? 'Gemini Helium · Web' : 'Gemini Helium'),
+            (sources.length > 0 ? 'Gemini Flash Lite · Web' : 'Gemini Flash Lite'),
           sources,
           pdfs,
           tests,
