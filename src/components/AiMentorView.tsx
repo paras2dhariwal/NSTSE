@@ -1,11 +1,19 @@
 import React, { useState } from 'react';
 import {
+  AlertCircle,
   BellPlus,
   Bot,
   CalendarClock,
   Check,
+  ClipboardList,
   Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Globe,
   Pencil,
+  Play,
+  RotateCcw,
   Send,
   Settings,
   Trash2,
@@ -20,10 +28,18 @@ import {
 } from '../engine/analyticsEngine';
 import {
   ChatMessage,
+  ChatSource,
   CompletedSession,
+  GeneratedPdfSpec,
+  GeneratedTestSpec,
   StudyReminder,
   SubjectId,
 } from '../types/nstse';
+import {
+  downloadAnswerAsPdf,
+  downloadStudyPdf,
+  downloadTestPdf,
+} from '../utils/pdfExport';
 import { toPlainEnglish } from '../utils/plainEnglish';
 
 interface AiMentorViewProps {
@@ -32,6 +48,7 @@ interface AiMentorViewProps {
   messages: ChatMessage[];
   onUpdateMessages: (updater: (prev: ChatMessage[]) => ChatMessage[]) => void;
   onSaveReminders: (next: StudyReminder[]) => void;
+  onLaunchCustomTest: (test: GeneratedTestSpec) => void;
 }
 
 export const AiMentorView: React.FC<AiMentorViewProps> = ({
@@ -40,6 +57,7 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
   messages,
   onUpdateMessages,
   onSaveReminders,
+  onLaunchCustomTest,
 }) => {
   const [input, setInput] = useState('');
   const [customSubject, setCustomSubject] = useState<SubjectId | 'General'>('General');
@@ -61,23 +79,33 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
   const fetchAssistantReply = async (
     questionText: string,
     historyContext: ChatMessage[]
-  ): Promise<{ text: string; engineLabel: string }> => {
-    try {
-      if (!navigator.onLine) {
-        return {
-          text: buildOfflineTutorReply(questionText, sessions),
-          engineLabel: 'Offline NSTSE Mentor',
-        };
-      }
+  ): Promise<{
+    text: string;
+    engineLabel: string;
+    sources?: ChatSource[];
+    pdfs?: GeneratedPdfSpec[];
+    tests?: GeneratedTestSpec[];
+    isError?: boolean;
+  }> => {
+    if (!navigator.onLine) {
+      return {
+        text: buildOfflineTutorReply(questionText, sessions),
+        engineLabel: 'Offline Mode (Limited)',
+      };
+    }
 
+    try {
       const summary = aggregateMetrics(sessions, '1m');
       const res = await fetch('/api/ai/tutor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: questionText,
-          persona: 'Gemini 4 Hydrogen',
-          history: historyContext.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+          persona: 'Gemini Helium',
+          history: historyContext
+            .filter((m) => !m.isError)
+            .slice(-10)
+            .map((m) => ({ role: m.role, text: m.text })),
           context: {
             currentMathAndCriticalThinkingSyllabus: getMathAndCriticalThinkingSyllabus(),
             overallAccuracy: summary.overallAccuracy,
@@ -88,21 +116,52 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
           },
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.reply) {
+        const sources: ChatSource[] = Array.isArray(data.sources)
+          ? data.sources.filter(
+              (s: unknown): s is ChatSource =>
+                Boolean(s) && typeof (s as ChatSource).url === 'string'
+            )
+          : [];
+        const pdfs: GeneratedPdfSpec[] = Array.isArray(data.pdfs)
+          ? data.pdfs.filter(
+              (p: unknown): p is GeneratedPdfSpec =>
+                Boolean(p) && typeof (p as GeneratedPdfSpec).title === 'string'
+            )
+          : [];
+        const tests: GeneratedTestSpec[] = Array.isArray(data.tests)
+          ? data.tests.filter(
+              (t: unknown): t is GeneratedTestSpec =>
+                Boolean(t) &&
+                typeof (t as GeneratedTestSpec).title === 'string' &&
+                Array.isArray((t as GeneratedTestSpec).questions) &&
+                (t as GeneratedTestSpec).questions.length > 0
+            )
+          : [];
         return {
           text: toPlainEnglish(String(data.reply)),
-          engineLabel: data.model || 'Gemini 4 Hydrogen',
+          engineLabel:
+            data.model ||
+            (sources.length > 0 ? 'Gemini Helium · Web' : 'Gemini Helium'),
+          sources,
+          pdfs,
+          tests,
         };
       }
       return {
-        text: buildOfflineTutorReply(questionText, sessions),
-        engineLabel: 'Offline NSTSE Mentor',
+        text: String(
+          data.error ||
+            'Could not reach the live AI mentor right now. Please try again in a moment.'
+        ),
+        engineLabel: 'Live AI Unavailable',
+        isError: true,
       };
     } catch {
       return {
-        text: buildOfflineTutorReply(questionText, sessions),
-        engineLabel: 'Offline NSTSE Mentor',
+        text: 'Network error while reaching the live AI mentor. Check your connection and click Retry.',
+        engineLabel: 'Connection Error',
+        isError: true,
       };
     }
   };
@@ -137,8 +196,47 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
           text: reply.text,
           timestamp: Date.now(),
           engineLabel: reply.engineLabel,
+          sources: reply.sources,
+          pdfs: reply.pdfs,
+          tests: reply.tests,
+          isError: reply.isError,
         },
       ]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRetryForMessage = async (assistantIdx: number) => {
+    if (loading) return;
+    const prevUser = messages[assistantIdx - 1];
+    if (!prevUser || prevUser.role !== 'user') return;
+
+    const historyBefore = messages.slice(0, assistantIdx);
+    const assistantId = messages[assistantIdx].id;
+    onUpdateMessages((prev) => prev.filter((m) => m.id !== assistantId));
+    setLoading(true);
+
+    try {
+      const reply = await fetchAssistantReply(prevUser.text, historyBefore);
+      const nextMsg: ChatMessage = {
+        id: `msg-a-${Date.now() + 1}`,
+        role: 'assistant',
+        text: reply.text,
+        timestamp: Date.now(),
+        engineLabel: reply.engineLabel,
+        sources: reply.sources,
+        pdfs: reply.pdfs,
+        tests: reply.tests,
+        isError: reply.isError,
+      };
+      onUpdateMessages((prev) => {
+        const userPos = prev.findIndex((m) => m.id === prevUser.id);
+        if (userPos === -1) return [...prev, nextMsg];
+        const copy = [...prev];
+        copy.splice(userPos + 1, 0, nextMsg);
+        return copy;
+      });
     } finally {
       setLoading(false);
     }
@@ -229,6 +327,10 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
         text: reply.text,
         timestamp: Date.now(),
         engineLabel: reply.engineLabel,
+        sources: reply.sources,
+        pdfs: reply.pdfs,
+        tests: reply.tests,
+        isError: reply.isError,
       };
       onUpdateMessages((prev) => {
         const userPos = prev.findIndex((m) => m.id === id);
@@ -280,10 +382,10 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
   };
 
   const quickPrompts = [
-    'Analyze my weak chapters and tell me what to study tonight',
-    'Explain recoil velocity and Newton second law numericals',
-    'Give me NSTSE shortcuts for Mole Concept & Valency',
-    'How do I solve the toughest Critical questions in the last 10 Qs?',
+    'Make a 10-question test on Force and Laws of Motion with solutions',
+    'Generate a PDF formula sheet for Algebraic Identities & Surface & Volume',
+    'Search the web for the latest Class 9 NSTSE exam pattern and syllabus',
+    'Explain Mole Concept with a complete worked numerical and common traps',
   ];
 
   return (
@@ -298,8 +400,15 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
             </span>
             <div>
               <h1 className="text-lg font-bold text-slate-900">NSTSE AI Study Mentor</h1>
-              <p className="text-xs text-slate-500">
-                Write your own Class 9 question below · Answers in plain English
+              <p className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap">
+                <span>Detailed answers</span>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 text-blue-700 font-medium">
+                  <Globe className="w-3 h-3" aria-hidden="true" />
+                  Google & Web
+                </span>
+                <span>·</span>
+                <span className="text-slate-600 font-medium">PDFs & Custom Tests</span>
               </p>
             </div>
           </div>
@@ -397,7 +506,7 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
                   sendPrompt(input, true);
                 }
               }}
-              placeholder="Type any custom Class 9 question, numerical, derivation, or doubt directly here..."
+              placeholder="Ask any question, paste a URL to read, ask for a PDF formula sheet, or ask to make a practice test..."
               className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 resize-y"
             />
             <button
@@ -500,16 +609,161 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
                         className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-line ${
                           isUser
                             ? 'bg-blue-700 text-white'
+                            : m.isError
+                            ? 'border border-amber-300 bg-amber-50 text-amber-950'
                             : 'border border-slate-200 bg-slate-50 text-slate-900'
                         }`}
                       >
+                        {m.isError && (
+                          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-800">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Live AI Error</span>
+                          </div>
+                        )}
                         {isUser ? m.text : toPlainEnglish(m.text)}
+
+                        {!isUser && m.pdfs && m.pdfs.length > 0 && (
+                          <div className="mt-3.5 space-y-2">
+                            {m.pdfs.map((pdf) => (
+                              <div
+                                key={pdf.id}
+                                className="rounded-lg border border-blue-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3"
+                              >
+                                <div className="flex items-start gap-2.5 min-w-0">
+                                  <span className="p-2 rounded-md bg-blue-50 text-blue-700 shrink-0">
+                                    <FileText className="w-4 h-4" aria-hidden="true" />
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-semibold text-slate-900 truncate">
+                                      {pdf.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500">
+                                      {pdf.sections.length} section{pdf.sections.length === 1 ? '' : 's'} · Ready to download as PDF
+                                    </p>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => downloadStudyPdf(pdf)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 transition-colors cursor-pointer shrink-0"
+                                >
+                                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                                  Download PDF
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {!isUser && m.tests && m.tests.length > 0 && (
+                          <div className="mt-3.5 space-y-2">
+                            {m.tests.map((test) => (
+                              <div
+                                key={test.id}
+                                className="rounded-lg border border-emerald-200 bg-white p-3.5 space-y-2.5"
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <span className="p-2 rounded-md bg-emerald-50 text-emerald-700 shrink-0">
+                                    <ClipboardList className="w-4 h-4" aria-hidden="true" />
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-semibold text-slate-900">
+                                      {test.title}
+                                    </p>
+                                    <p className="text-xs text-slate-500">
+                                      {test.subject}
+                                      {test.chapter && test.chapter !== test.subject ? ` · ${test.chapter}` : ''} ·{' '}
+                                      {test.questions.length} Question{test.questions.length === 1 ? '' : 's'} ·{' '}
+                                      {test.secondsPerQuestion}s/Q
+                                    </p>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => onLaunchCustomTest(test)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 transition-colors cursor-pointer"
+                                  >
+                                    <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                                    Start Test
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => downloadTestPdf(test)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors cursor-pointer"
+                                  >
+                                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                                    Download Paper PDF
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {!isUser && m.sources && m.sources.length > 0 && (
+                          <div className="mt-3 pt-2.5 border-t border-slate-200/80 space-y-1.5">
+                            <p className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
+                              <Globe className="w-3 h-3 text-blue-700" aria-hidden="true" />
+                              Web Sources
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {m.sources.map((src) => {
+                                let label = src.title || src.url;
+                                if (!src.title) {
+                                  try {
+                                    label = new URL(src.url).hostname.replace(/^www\./, '');
+                                  } catch {
+                                    label = src.url;
+                                  }
+                                }
+                                return (
+                                  <a
+                                    key={src.url}
+                                    href={src.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-blue-700 hover:border-blue-400 hover:bg-blue-50 transition-colors max-w-[260px]"
+                                  >
+                                    <span className="truncate">{label}</span>
+                                    <ExternalLink className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      {/* Question & Answer Settings / Action Strip (Copy, Edit, Delete) */}
+                      {/* Question & Answer Settings / Action Strip (Copy, PDF, Edit, Retry, Delete) */}
                       <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                         {m.engineLabel && (
                           <span className="font-mono text-slate-400">{m.engineLabel}</span>
+                        )}
+                        {m.isError && idx > 0 && messages[idx - 1]?.role === 'user' && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => handleRetryForMessage(idx)}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                            <span>Retry</span>
+                          </button>
+                        )}
+                        {!isUser && !m.isError && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const prevQuestion = messages[idx - 1]?.role === 'user' ? messages[idx - 1].text : 'NSTSE AI Explanation';
+                              downloadAnswerAsPdf(prevQuestion.slice(0, 72), m.text, m.sources);
+                            }}
+                            aria-label="Download answer as PDF"
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" aria-hidden="true" />
+                            <span>Save PDF</span>
+                          </button>
                         )}
                         <button
                           type="button"
@@ -562,7 +816,9 @@ export const AiMentorView: React.FC<AiMentorViewProps> = ({
             })
           )}
           {loading && (
-            <p className="text-xs font-mono text-slate-500">Thinking through your question...</p>
+            <p className="text-xs font-mono text-slate-500">
+              Working on your request (web search, notes, PDF, or test)...
+            </p>
           )}
         </div>
       </section>

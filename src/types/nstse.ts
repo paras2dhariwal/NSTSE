@@ -108,12 +108,44 @@ export interface StudyReminder {
   source: 'ai_pattern' | 'manual';
 }
 
+export interface ChatSource {
+  url: string;
+  title?: string;
+}
+
+export interface GeneratedPdfSection {
+  heading: string;
+  body: string;
+}
+
+export interface GeneratedPdfSpec {
+  id: string;
+  title: string;
+  subtitle?: string;
+  filename?: string;
+  sections: GeneratedPdfSection[];
+}
+
+export interface GeneratedTestSpec {
+  id: string;
+  title: string;
+  subject: SubjectId;
+  chapter?: string;
+  mode: SessionMode;
+  secondsPerQuestion: number;
+  questions: Question[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   timestamp: number;
   engineLabel?: string;
+  sources?: ChatSource[];
+  pdfs?: GeneratedPdfSpec[];
+  tests?: GeneratedTestSpec[];
+  isError?: boolean;
 }
 
 export interface DeepReportData {

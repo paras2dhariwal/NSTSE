@@ -416,5 +416,11 @@ export function buildOfflineTutorReply(
     return "Here are three handy Class 9 Maths shortcuts:\n\n1. Remainder Theorem: Dividing P(x) by (x - a) always leaves remainder P(a).\n2. Heron's Formula: First find half the perimeter s = (a + b + c) / 2, then Area = √(s × (s - a) × (s - b) × (s - c)).\n3. Algebraic identity: If x + 1/x = k, then x² + 1/x² = k² - 2 and x³ + 1/x³ = k³ - 3k.";
   }
 
-  return `Right now your overall accuracy is ${metrics.overallAccuracy}% across ${metrics.sessionsCount} practice session(s). Ask me any Class 9 Maths, Physics, Chemistry, Biology, or Critical Thinking question in plain words, or ask what you should study next!`;
+  return [
+    "You are currently offline, so I can't answer custom real-time questions or search the web right now.",
+    '',
+    `Your saved practice progress is still available locally (${metrics.overallAccuracy}% accuracy across ${metrics.sessionsCount} session(s)).`,
+    '',
+    'Reconnect to the internet and ask this question again to get a full, step-by-step explanation with web search verification.',
+  ].join('\n');
 }

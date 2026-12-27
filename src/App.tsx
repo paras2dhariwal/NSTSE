@@ -27,6 +27,7 @@ import {
 import {
   ChatMessage,
   CompletedSession,
+  GeneratedTestSpec,
   PrepCategory,
   Question,
   SessionConfig,
@@ -103,6 +104,39 @@ export default function App() {
     });
 
     setView({ screen: 'exam', sessionId, config, questions });
+  };
+
+  const launchCustomTest = (test: GeneratedTestSpec) => {
+    const nonce = nextAttemptNonce();
+    const sessionId = `ai-sess-${Date.now()}-${nonce}`;
+    const totalMinutesLimit = Math.max(
+      5,
+      Math.ceil((test.questions.length * test.secondsPerQuestion) / 60)
+    );
+    const config: SessionConfig = {
+      category: test.chapter ? 'chapter_wise' : 'subject_wise',
+      mode: test.mode,
+      subjects: [...new Set(test.questions.map((q) => q.subject))],
+      chapters: test.chapter ? [test.chapter] : [],
+      questionCount: test.questions.length,
+      secondsPerQuestion: test.secondsPerQuestion,
+      totalMinutesLimit,
+    };
+
+    appendSeenSignatures(test.questions.map((q) => q.signature));
+    saveActiveDraft({
+      id: sessionId,
+      startedAt: Date.now(),
+      config,
+      questions: test.questions,
+      answers: {},
+      notes: {},
+      timePerQuestionMap: {},
+      currentSlideIndex: 0,
+      elapsedSeconds: 0,
+    });
+
+    setView({ screen: 'exam', sessionId, config, questions: test.questions });
   };
 
   const handleCompleteSession = (result: CompletedSession, questions: Question[]) => {
@@ -221,6 +255,7 @@ export default function App() {
           messages={messages}
           onUpdateMessages={handleUpdateMessages}
           onSaveReminders={handleSaveReminders}
+          onLaunchCustomTest={launchCustomTest}
         />
       )}
 
