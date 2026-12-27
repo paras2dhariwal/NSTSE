@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, ShieldAlert, User } from 'lucide-react';
 import { checkLoginCredentials } from '../engine/storage';
+import { PWAInstallButton } from './PWAControls';
 
 interface LoginViewProps {
   onLoginSuccess: (userId: string) => void;
@@ -135,6 +136,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                 Unlock Prep Workspace
               </button>
             </form>
+
+            <div className="mt-5 pt-5 border-t border-slate-100 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500">Use on this device without internet</span>
+              <PWAInstallButton />
+            </div>
           </div>
         </div>
       </div>

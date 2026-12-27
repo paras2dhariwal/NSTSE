@@ -19,7 +19,7 @@ export const TopBar: React.FC<TopBarProps> = ({ activeTab, onNavigate, onLogout 
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm no-print">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex items-center justify-between gap-8">
+      <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex items-center justify-between gap-3 sm:gap-8">
         {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"
